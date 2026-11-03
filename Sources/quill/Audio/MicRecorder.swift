@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import CoreAudio
 import Foundation
 
 /// Records the default input device to a file via AVAudioEngine, encoding AAC
@@ -144,6 +145,7 @@ final class MicRecorder: @unchecked Sendable {
                 voice = false
             }
         }
+        if !voice { Self.bindDefaultInputDevice(input) }
         let inputFormat = input.outputFormat(forBus: 0)
 
         // One explicit mono client format for the Voice I/O boundary — never
@@ -202,8 +204,40 @@ final class MicRecorder: @unchecked Sendable {
         lastBufferAt = Date()
 
         let report = "mic: voiceProcessing=\(input.isVoiceProcessingEnabled) "
+            + "device=\(Self.defaultInputDevice().map(String.init) ?? "?") "
             + "input=\(input.outputFormat(forBus: 0)) tap=\(tapFormat)\n"
         FileHandle.standardError.write(Data(report.utf8))
+    }
+
+    /// AVAudioEngine's implicit input binding can sit on a route whose IO
+    /// cycle never runs — built-in mic in, AirPods out, the input node then
+    /// reports a 3-channel format and delivers zero buffers for a whole call.
+    /// Binding the current default input explicitly makes it deliver.
+    private static func bindDefaultInputDevice(_ input: AVAudioInputNode) {
+        guard var device = defaultInputDevice(), let unit = input.audioUnit else { return }
+        let status = AudioUnitSetProperty(
+            unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+            &device, UInt32(MemoryLayout<AudioDeviceID>.size)
+        )
+        if status != noErr {
+            FileHandle.standardError.write(Data(
+                "warning: binding mic to input device \(device) failed (\(status))\n".utf8
+            ))
+        }
+    }
+
+    private static func defaultInputDevice() -> AudioDeviceID? {
+        var device = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device
+        )
+        return status == noErr && device != 0 ? device : nil
     }
 
     /// `stateLock` must be held by the caller.
