@@ -29,12 +29,15 @@ final class MicRecorder: @unchecked Sendable {
         case engineStartFailed(Error)
         case fileCreationFailed(Error)
         case formatUnsupported(AVAudioFormat)
+        case routeChanging(tapRate: Double, deviceRate: Double)
 
         var description: String {
             switch self {
             case .engineStartFailed(let e): return "mic engine start failed: \(e)"
             case .fileCreationFailed(let e): return "mic file creation failed: \(e)"
             case .formatUnsupported(let f): return "can't downmix mic format \(f)"
+            case .routeChanging(let tap, let device):
+                return "mic route is changing (tap \(Int(tap)) Hz, device \(Int(device)) Hz) — try again"
             }
         }
     }
@@ -146,7 +149,10 @@ final class MicRecorder: @unchecked Sendable {
             }
         }
         if !voice { Self.bindDefaultInputDevice(input) }
-        let inputFormat = input.outputFormat(forBus: 0)
+        // After an explicit bind the node's cached output format still
+        // describes the implicit route (AirPods switching to 24 kHz hands-free
+        // next to a 48 kHz built-in mic), so read the bound device's format.
+        let inputFormat = voice ? input.outputFormat(forBus: 0) : input.inputFormat(forBus: 0)
 
         // One explicit mono client format for the Voice I/O boundary — never
         // accept the inherited multichannel route format (a 9-channel device
@@ -184,6 +190,7 @@ final class MicRecorder: @unchecked Sendable {
             tapFormat = inputFormat
         }
         let checkFrames = Int(monoFormat.sampleRate)
+        try Self.checkTapRate(tapFormat.sampleRate, deviceRate: input.inputFormat(forBus: 0).sampleRate)
         input.installTap(onBus: 0, bufferSize: 4096, format: tapFormat) { [weak self] buffer, _ in
             guard let self, self.stateLock.try() else { return }
             defer { self.stateLock.unlock() }
@@ -207,6 +214,16 @@ final class MicRecorder: @unchecked Sendable {
             + "device=\(Self.defaultInputDevice().map(String.init) ?? "?") "
             + "input=\(input.outputFormat(forBus: 0)) tap=\(tapFormat)\n"
         FileHandle.standardError.write(Data(report.utf8))
+    }
+
+    /// `installTap` raises an Objective-C exception when the tap and device
+    /// sample rates differ. Swift cannot catch it: AppKit swallows it inside a
+    /// menu action (no error shown, the system tap keeps running orphaned) and
+    /// it aborts the process from the watchdog. Fail as a Swift error instead.
+    static func checkTapRate(_ tapRate: Double, deviceRate: Double) throws {
+        guard tapRate == deviceRate else {
+            throw RecorderError.routeChanging(tapRate: tapRate, deviceRate: deviceRate)
+        }
     }
 
     /// AVAudioEngine's implicit input binding can sit on a route whose IO

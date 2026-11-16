@@ -27,6 +27,13 @@ final class MicTrackWriterTests: XCTestCase {
         XCTAssertEqual(Double(file.length), expected, accuracy: 48_000 * 0.1)
     }
 
+    /// Regression for 2026-11-16: a 24 kHz tap on a 48 kHz device made
+    /// `installTap` raise an uncatchable exception, so start failed silently.
+    func testTapRateMismatchThrowsInsteadOfReachingInstallTap() {
+        XCTAssertNoThrow(try MicRecorder.checkTapRate(48_000, deviceRate: 48_000))
+        XCTAssertThrowsError(try MicRecorder.checkTapRate(24_000, deviceRate: 48_000))
+    }
+
     private func tone(sampleRate: Double, channels: AVAudioChannelCount, seconds: Double) -> AVAudioPCMBuffer {
         // >2 channels need a layout; a discrete layout matches what the
         // MacBook mic array reports.
