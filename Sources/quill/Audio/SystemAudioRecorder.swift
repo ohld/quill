@@ -42,6 +42,20 @@ final class SystemAudioRecorder {
     private var recording = false
     private var generation: UInt64 = 0
     private var capturedFirstBufferAt: Date?
+    private var lastBufferAt = Date()
+    private var framesWritten: Int64 = 0
+    private var sampleRate: Double = 0
+
+    var status: TrackStatus {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return TrackStatus(
+            device: nil,
+            captured: sampleRate > 0 ? Double(framesWritten) / sampleRate : 0,
+            live: recording && capturedFirstBufferAt != nil
+                && Date().timeIntervalSince(lastBufferAt) < TrackStatus.liveWindow
+        )
+    }
 
     /// Wall-clock time of the first captured buffer — the track's true start,
     /// used to offset-align the two tracks' transcript timestamps.
@@ -61,6 +75,7 @@ final class SystemAudioRecorder {
 
         generation &+= 1
         capturedFirstBufferAt = nil
+        framesWritten = 0
 
         let description = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
         description.name = "quill system tap"
@@ -74,6 +89,7 @@ final class SystemAudioRecorder {
 
         do {
             let format = try tapStreamFormat()
+            sampleRate = format.sampleRate
             try createAggregateDevice(tapUUID: description.uuid)
             file = try makeFile(url: url, format: format)
             try installIOProc(format: format, generation: generation)
@@ -178,6 +194,8 @@ final class SystemAudioRecorder {
             ) else { return }
             do {
                 try file.write(from: buffer)
+                self.framesWritten += Int64(buffer.frameLength)
+                self.lastBufferAt = Date()
             } catch {
                 FileHandle.standardError.write(Data("system track write failed: \(error)\n".utf8))
             }

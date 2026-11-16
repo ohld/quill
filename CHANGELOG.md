@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- A failed recording start is always visible and never leaves a hidden
+  session: AVAudioEngine exceptions are caught, the icon turns red before any
+  capture starts, and a second press stops the live session instead of
+  starting another one. Previously a 24 kHz hands-free headset next to the
+  48 kHz built-in mic made start fail silently while system audio kept
+  recording into orphan folders.
+- System audio is recorded even when the microphone cannot start; the mic
+  keeps retrying and the menu shows it as "no audio".
+- Record the headset microphone a call app is actually using (AirPods opened
+  by Zoom while the default input is the built-in mic), and follow it when the
+  call app opens or releases it mid-session.
+
+### Changed
+
+- The menu shows the recorded microphone's name and how much audio each track
+  has captured.
+
 ## [0.1.1] - 2026-10-31
 
 ### Fixed

@@ -129,16 +129,12 @@ final class MenuBarController {
         }
     }
 
-    /// A recorder is considered connected only after its first audio buffer
-    /// arrives. This distinguishes "the API started" from "audio is flowing".
-    func updateSources(recording: Bool, micActive: Bool, systemActive: Bool) {
-        if !recording {
-            micLabel.title = "Microphone: ready"
-            systemLabel.title = "System audio: ready"
-            return
-        }
-        micLabel.title = micActive ? "Microphone: ● audio flowing" : "Microphone: … waiting for audio"
-        systemLabel.title = systemActive ? "System audio: ● audio flowing" : "System audio: … waiting for audio"
+    /// Per-track status while recording: which microphone, how much audio
+    /// each track has captured, and "no audio" when a track is not growing.
+    /// nil means no session.
+    func updateSources(mic: TrackStatus?, system: TrackStatus?) {
+        micLabel.title = mic?.line("Microphone") ?? "Microphone: ready"
+        systemLabel.title = system?.line("System audio") ?? "System audio: ready"
     }
 
     /// Show transcription progress/failure as a second status line in the

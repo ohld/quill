@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import CoreAudio
 import Foundation
+import QuillObjC
 
 /// Records the default input device to a file via AVAudioEngine, encoding AAC
 /// mono. Buffers stream straight to disk — nothing is held in memory, so
@@ -30,6 +31,7 @@ final class MicRecorder: @unchecked Sendable {
         case fileCreationFailed(Error)
         case formatUnsupported(AVAudioFormat)
         case routeChanging(tapRate: Double, deviceRate: Double)
+        case audioException(String)
 
         var description: String {
             switch self {
@@ -38,6 +40,7 @@ final class MicRecorder: @unchecked Sendable {
             case .formatUnsupported(let f): return "can't downmix mic format \(f)"
             case .routeChanging(let tap, let device):
                 return "mic route is changing (tap \(Int(tap)) Hz, device \(Int(device)) Hz) — try again"
+            case .audioException(let reason): return "mic audio engine error: \(reason)"
             }
         }
     }
@@ -50,6 +53,9 @@ final class MicRecorder: @unchecked Sendable {
     private var voiceProcessing = false
     private var generation: UInt64 = 0
     private var capturedFirstBufferAt: Date?
+    /// Device the raw engine is bound to; nil on the voice-processing path.
+    private var boundDevice: AudioDeviceID?
+    private var deviceName: String?
 
     // Stall watchdog: restarts the engine when buffers stop arriving.
     private var watchdog: DispatchSourceTimer?
@@ -70,25 +76,42 @@ final class MicRecorder: @unchecked Sendable {
     private var livenessPeak: Float = 0
     private var livenessSettled = false
 
-    /// Start capturing the mic, encoding AAC into `url` (use a .caf extension).
-    /// A clean stop is still required to finalize AAC packet metadata.
-    func start(writingTo url: URL, voiceProcessing: Bool) throws {
+    var status: TrackStatus {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard !recording else { return }
+        return TrackStatus(
+            device: deviceName,
+            captured: writer.map { Double($0.framesWritten) / $0.format.sampleRate } ?? 0,
+            live: recording && capturedFirstBufferAt != nil
+                && Date().timeIntervalSince(lastBufferAt) < TrackStatus.liveWindow
+        )
+    }
+
+    /// Start capturing the mic, encoding AAC into `url` (use a .caf extension).
+    /// A clean stop is still required to finalize AAC packet metadata.
+    ///
+    /// A mic that cannot start never fails the session: the returned error is
+    /// for display, the recorder stays armed and the watchdog keeps retrying,
+    /// so the system track is recorded regardless.
+    @discardableResult
+    func start(writingTo url: URL, voiceProcessing: Bool) -> Error? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !recording else { return nil }
 
         generation &+= 1
         capturedFirstBufferAt = nil
         stallRestarts = 0
         self.url = url
         self.voiceProcessing = voiceProcessing
+        recording = true
+        var failure: Error?
         do {
             try attach(generation: generation)
-            recording = true
         } catch {
-            writer = nil
-            self.url = nil
-            throw error
+            failure = error
+            lastBufferAt = Date()
+            FileHandle.standardError.write(Data("mic start failed: \(error) — will retry\n".utf8))
         }
 
         let timer = DispatchSource.makeTimerSource(queue: .main)
@@ -96,6 +119,7 @@ final class MicRecorder: @unchecked Sendable {
         timer.setEventHandler { [weak self] in self?.restartIfStalled() }
         timer.resume()
         watchdog = timer
+        return failure
     }
 
     /// Stop capturing and finalize the file. Idempotent.
@@ -114,8 +138,7 @@ final class MicRecorder: @unchecked Sendable {
         // acquired it, and new callbacks use try() and see recording == false.
         writer = nil
         url = nil
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
+        teardownEngine()
         if capturedFirstBufferAt == nil {
             FileHandle.standardError.write(Data(
                 "warning: mic delivered no audio this session — mic track is empty\n".utf8
@@ -128,7 +151,35 @@ final class MicRecorder: @unchecked Sendable {
     /// Build the engine graph and start capture, creating the AAC file on the
     /// first call. Called at start, after a stall, and (raw) if the voice
     /// processing liveness check trips. `stateLock` must be held by the caller.
+    ///
+    /// AVAudioEngine raises Objective-C exceptions on route races. Uncaught,
+    /// AppKit swallows one inside a menu action (start fails with no error)
+    /// and it aborts the app from the watchdog, so every engine call runs
+    /// through the catcher and fails as a Swift error.
     private func attach(generation: UInt64) throws {
+        var failure: Error?
+        do {
+            try QuillExceptionCatcher.perform {
+                do { try self.buildAndStart(generation: generation) } catch { failure = error }
+            }
+        } catch {
+            failure = RecorderError.audioException(error.localizedDescription)
+        }
+        if let failure {
+            teardownEngine()
+            throw failure
+        }
+    }
+
+    /// `stateLock` must be held by the caller.
+    private func teardownEngine() {
+        try? QuillExceptionCatcher.perform {
+            self.engine.stop()
+            self.engine.inputNode.removeTap(onBus: 0)
+        }
+    }
+
+    private func buildAndStart(generation: UInt64) throws {
         engine = AVAudioEngine()
         let input = engine.inputNode
 
@@ -148,10 +199,12 @@ final class MicRecorder: @unchecked Sendable {
                 voice = false
             }
         }
-        if !voice { Self.bindDefaultInputDevice(input) }
+        boundDevice = voice ? nil : InputDevices.preferred()
+        deviceName = (boundDevice ?? InputDevices.defaultInput()).flatMap(InputDevices.name)
+        if let boundDevice { Self.bind(input, to: boundDevice) }
         // After an explicit bind the node's cached output format still
-        // describes the implicit route (AirPods switching to 24 kHz hands-free
-        // next to a 48 kHz built-in mic), so read the bound device's format.
+        // describes the implicit route (a 24 kHz hands-free headset next to
+        // the 48 kHz built-in mic), so read the bound device's format.
         let inputFormat = voice ? input.outputFormat(forBus: 0) : input.inputFormat(forBus: 0)
 
         // One explicit mono client format for the Voice I/O boundary — never
@@ -205,13 +258,12 @@ final class MicRecorder: @unchecked Sendable {
         do {
             try engine.start()
         } catch {
-            input.removeTap(onBus: 0)
             throw RecorderError.engineStartFailed(error)
         }
         lastBufferAt = Date()
 
         let report = "mic: voiceProcessing=\(input.isVoiceProcessingEnabled) "
-            + "device=\(Self.defaultInputDevice().map(String.init) ?? "?") "
+            + "device=\(deviceName ?? "?") "
             + "input=\(input.outputFormat(forBus: 0)) tap=\(tapFormat)\n"
         FileHandle.standardError.write(Data(report.utf8))
     }
@@ -229,9 +281,10 @@ final class MicRecorder: @unchecked Sendable {
     /// AVAudioEngine's implicit input binding can sit on a route whose IO
     /// cycle never runs — built-in mic in, AirPods out, the input node then
     /// reports a 3-channel format and delivers zero buffers for a whole call.
-    /// Binding the current default input explicitly makes it deliver.
-    private static func bindDefaultInputDevice(_ input: AVAudioInputNode) {
-        guard var device = defaultInputDevice(), let unit = input.audioUnit else { return }
+    /// Binding the chosen input (see `InputDevices`) explicitly makes it deliver.
+    private static func bind(_ input: AVAudioInputNode, to device: AudioDeviceID) {
+        var device = device
+        guard let unit = input.audioUnit else { return }
         let status = AudioUnitSetProperty(
             unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
             &device, UInt32(MemoryLayout<AudioDeviceID>.size)
@@ -241,20 +294,6 @@ final class MicRecorder: @unchecked Sendable {
                 "warning: binding mic to input device \(device) failed (\(status))\n".utf8
             ))
         }
-    }
-
-    private static func defaultInputDevice() -> AudioDeviceID? {
-        var device = AudioDeviceID(0)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device
-        )
-        return status == noErr && device != 0 ? device : nil
     }
 
     /// `stateLock` must be held by the caller.
@@ -311,6 +350,11 @@ final class MicRecorder: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard recording else { return }
+        // The call app opened (or released) a headset mic: follow it.
+        if !voiceProcessing, let preferred = InputDevices.preferred(), preferred != boundDevice {
+            restartLocked(reason: "call microphone is now \(InputDevices.name(of: preferred) ?? "?") — switching")
+            return
+        }
         let stalled = Date().timeIntervalSince(lastBufferAt)
         let limit = min(3 * pow(2, Double(stallRestarts)), 60)
         guard stalled >= limit else { return }
@@ -323,8 +367,7 @@ final class MicRecorder: @unchecked Sendable {
     private func restartLocked(reason: String) {
         FileHandle.standardError.write(Data("warning: \(reason)\n".utf8))
         generation &+= 1
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
+        teardownEngine()
         do {
             try attach(generation: generation)
         } catch {

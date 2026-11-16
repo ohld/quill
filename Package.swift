@@ -12,9 +12,11 @@ let package = Package(
         .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.17.5"),
     ],
     targets: [
+        .target(name: "QuillObjC"),
         .executableTarget(
             name: "quill",
             dependencies: [
+                "QuillObjC",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "FluidAudio", package: "FluidAudio"),
             ],
@@ -32,7 +34,7 @@ let package = Package(
         ),
         .testTarget(
             name: "quillTests",
-            dependencies: ["quill"]
+            dependencies: ["quill", "QuillObjC"]
         ),
     ]
 )
