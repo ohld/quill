@@ -15,6 +15,9 @@
 - Record the headset microphone a call app is actually using (AirPods opened
   by Zoom while the default input is the built-in mic), and follow it when the
   call app opens or releases it mid-session.
+- Record both tracks when the audio device runs above 48 kHz, such as MacBook
+  speakers set to 96 kHz. Every write failed there and the track stayed empty.
+  See `docs/postmortem-2026-12-empty-system-audio.md`.
 - Warn from the menu bar within seconds when a track stops arriving or cannot
   be written, and show "write failed" in the menu instead of "no audio".
 

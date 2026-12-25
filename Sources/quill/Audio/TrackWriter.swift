@@ -1,7 +1,8 @@
 @preconcurrency import AVFoundation
 import Foundation
 
-/// One track's AAC file with a fixed format chosen from the first route.
+/// One track's AAC file with a fixed format chosen from the first route,
+/// capped at the highest rate the encoder supports.
 /// Buffers in any other format (rate, channel count, interleaving) are
 /// converted to it, and lost time is filled with silence so the two tracks'
 /// timestamps stay aligned. Not thread-safe.
@@ -19,7 +20,12 @@ final class TrackWriter {
     /// Gaps shorter than this are clock jitter, not lost audio.
     private static let gapTolerance: TimeInterval = 0.5
 
-    init(url: URL, sampleRate: Double, channels: AVAudioChannelCount) throws {
+    /// Apple's AAC encoder stops here. Above it `AVAudioFile` still opens the
+    /// file and only the writes fail, so the track stays empty.
+    private static let maxSampleRate: Double = 48_000
+
+    init(url: URL, sampleRate deviceRate: Double, channels: AVAudioChannelCount) throws {
+        let sampleRate = min(deviceRate, Self.maxSampleRate)
         format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: sampleRate,

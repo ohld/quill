@@ -172,10 +172,13 @@ final class SystemAudioRecorder {
                 bufferListNoCopy: inInputData,
                 deallocator: nil
             ) else { return }
+            let alreadyFailing = self.progress.isFailing
             do {
                 try self.progress.write(frames: Int64(buffer.frameLength)) {
                     try writer.write(buffer, elapsed: now.timeIntervalSince(first))
                 }
+            } catch where alreadyFailing {
+                // Logged when it began; this runs about 190 times a second.
             } catch {
                 FileHandle.standardError.write(Data("system track write failed: \(error)\n".utf8))
             }
@@ -212,6 +215,8 @@ extension SystemAudioRecorder {
         private var lastWriteAt: ContinuousClock.Instant?
         private var firstFailedWriteAt: ContinuousClock.Instant?
         private var framesWritten: Int64 = 0
+
+        var isFailing: Bool { firstFailedWriteAt != nil }
 
         mutating func write(
             frames: Int64,
