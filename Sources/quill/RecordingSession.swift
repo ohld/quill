@@ -2,16 +2,39 @@ import Foundation
 
 /// What one track is doing right now, for the menu.
 struct TrackStatus: Equatable {
-    /// A track with no buffer for this long is shown as "no audio".
-    static let liveWindow: TimeInterval = 3
+    /// A track with no progress for this long is shown as stalled.
+    static let liveWindow: Duration = .seconds(3)
 
-    var device: String?
-    var captured: TimeInterval
-    var live: Bool
+    let device: String?
+    let captured: TimeInterval
+    let writeStalled: Bool
+    let stalledSince: ContinuousClock.Instant?
+    let live: Bool
+
+    init(
+        device: String?,
+        captured: TimeInterval,
+        lastBufferAt: ContinuousClock.Instant?,
+        writeStalledSince: ContinuousClock.Instant? = nil,
+        now: ContinuousClock.Instant = .now
+    ) {
+        self.device = device
+        self.captured = captured
+        let stalledWrite = writeStalledSince.flatMap { progress in
+            progress.duration(to: now) >= Self.liveWindow ? progress : nil
+        }
+        let stalledBuffer = lastBufferAt.flatMap { arrival in
+            arrival.duration(to: now) >= Self.liveWindow ? arrival : nil
+        }
+        writeStalled = stalledWrite != nil
+        stalledSince = stalledWrite ?? stalledBuffer
+        live = lastBufferAt != nil && stalledSince == nil
+    }
 
     /// "Microphone: ● AirPods Pro · 12:34" / "System audio: no audio · 0:07".
     func line(_ label: String) -> String {
-        let parts = [live ? "●" : "no audio", device, Self.duration(captured)].compactMap { $0 }
+        let activity = writeStalled ? "write failed" : (live ? "●" : "no audio")
+        let parts = [activity, device, Self.duration(captured)].compactMap { $0 }
         return "\(label): " + parts.joined(separator: " · ").replacingOccurrences(of: "● · ", with: "● ")
     }
 
@@ -21,6 +44,33 @@ struct TrackStatus: Equatable {
         return h > 0
             ? String(format: "%d:%02d:%02d", h, m, s)
             : String(format: "%d:%02d", m, s)
+    }
+}
+
+struct TrackStallWarnings {
+    enum Tracks: Equatable {
+        case mic, system, both
+    }
+
+    private var warnedMicSince: ContinuousClock.Instant?
+    private var warnedSystemSince: ContinuousClock.Instant?
+
+    /// New progress ends the previous stall, even if it came and went
+    /// between two ticks. Nil statuses clear the warnings when recording stops.
+    mutating func update(mic: TrackStatus?, system: TrackStatus?) -> Tracks? {
+        let micStall = mic?.stalledSince
+        let systemStall = system?.stalledSince
+        let warnMic = micStall != nil && micStall != warnedMicSince
+        let warnSystem = systemStall != nil && systemStall != warnedSystemSince
+        warnedMicSince = micStall
+        warnedSystemSince = systemStall
+
+        switch (warnMic, warnSystem) {
+        case (true, true): return .both
+        case (true, false): return .mic
+        case (false, true): return .system
+        case (false, false): return nil
+        }
     }
 }
 

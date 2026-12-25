@@ -53,13 +53,15 @@ final class MicRecorder: @unchecked Sendable {
     private var voiceProcessing = false
     private var generation: UInt64 = 0
     private var capturedFirstBufferAt: Date?
+    private var lastBufferAt: ContinuousClock.Instant?
     /// Device the raw engine is bound to; nil on the voice-processing path.
     private var boundDevice: AudioDeviceID?
     private var deviceName: String?
 
     // Stall watchdog: restarts the engine when buffers stop arriving.
     private var watchdog: DispatchSourceTimer?
-    private var lastBufferAt = Date()
+    // A retry buys the watchdog time, but only a buffer can restore liveness.
+    private var lastWatchdogActivityAt = Date()
     private var stallRestarts = 0
 
     /// Wall-clock time of the first captured buffer — the track's true start,
@@ -82,8 +84,7 @@ final class MicRecorder: @unchecked Sendable {
         return TrackStatus(
             device: deviceName,
             captured: writer.map { Double($0.framesWritten) / $0.format.sampleRate } ?? 0,
-            live: recording && capturedFirstBufferAt != nil
-                && Date().timeIntervalSince(lastBufferAt) < TrackStatus.liveWindow
+            lastBufferAt: recording ? lastBufferAt : nil
         )
     }
 
@@ -101,6 +102,7 @@ final class MicRecorder: @unchecked Sendable {
 
         generation &+= 1
         capturedFirstBufferAt = nil
+        lastBufferAt = nil
         stallRestarts = 0
         self.url = url
         self.voiceProcessing = voiceProcessing
@@ -110,7 +112,7 @@ final class MicRecorder: @unchecked Sendable {
             try attach(generation: generation)
         } catch {
             failure = error
-            lastBufferAt = Date()
+            lastWatchdogActivityAt = Date()
             FileHandle.standardError.write(Data("mic start failed: \(error) — will retry\n".utf8))
         }
 
@@ -260,7 +262,7 @@ final class MicRecorder: @unchecked Sendable {
         } catch {
             throw RecorderError.engineStartFailed(error)
         }
-        lastBufferAt = Date()
+        lastWatchdogActivityAt = Date()
 
         let report = "mic: voiceProcessing=\(input.isVoiceProcessingEnabled) "
             + "device=\(deviceName ?? "?") "
@@ -301,7 +303,8 @@ final class MicRecorder: @unchecked Sendable {
         let now = Date()
         let first = capturedFirstBufferAt ?? now
         capturedFirstBufferAt = first
-        lastBufferAt = now
+        lastBufferAt = .now
+        lastWatchdogActivityAt = now
         stallRestarts = 0
         do {
             try writer?.write(buffer, elapsed: now.timeIntervalSince(first))
@@ -355,7 +358,7 @@ final class MicRecorder: @unchecked Sendable {
             restartLocked(reason: "call microphone is now \(InputDevices.name(of: preferred) ?? "?") — switching")
             return
         }
-        let stalled = Date().timeIntervalSince(lastBufferAt)
+        let stalled = Date().timeIntervalSince(lastWatchdogActivityAt)
         let limit = min(3 * pow(2, Double(stallRestarts)), 60)
         guard stalled >= limit else { return }
         stallRestarts += 1
@@ -371,7 +374,7 @@ final class MicRecorder: @unchecked Sendable {
         do {
             try attach(generation: generation)
         } catch {
-            lastBufferAt = Date()
+            lastWatchdogActivityAt = Date()
             FileHandle.standardError.write(Data(
                 "mic restart failed: \(error) — will retry\n".utf8
             ))

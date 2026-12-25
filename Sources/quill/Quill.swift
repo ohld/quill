@@ -219,9 +219,7 @@ final class AppController {
         sessionCallPlatform = platform
         menuBar.update(recording: true, elapsed: "0:00")
         menuBar.updateSources(mic: newSession.micStatus, system: newSession.systemStatus)
-        ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
-        }
+        ticker = Self.scheduleRecordingTick { [weak self] in self?.tick() }
 
         do {
             let micError = try newSession.start()
@@ -302,6 +300,15 @@ final class AppController {
             let name = dir.lastPathComponent
             menuBar.showTranscriptionFailure(sessionName: name)
         }
+    }
+
+    static func scheduleRecordingTick(_ tick: @escaping @MainActor () -> Void) -> Timer {
+        let timer = Timer(timeInterval: 1, repeats: true) { _ in
+            MainActor.assumeIsolated { tick() }
+        }
+        // NSMenu tracks in a different run loop mode from the rest of the app.
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
     }
 
     private func tick() {

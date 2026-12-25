@@ -42,19 +42,13 @@ final class SystemAudioRecorder {
     private var recording = false
     private var generation: UInt64 = 0
     private var capturedFirstBufferAt: Date?
-    private var lastBufferAt = Date()
-    private var framesWritten: Int64 = 0
+    private var progress = WriteProgress()
     private var sampleRate: Double = 0
 
     var status: TrackStatus {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return TrackStatus(
-            device: nil,
-            captured: sampleRate > 0 ? Double(framesWritten) / sampleRate : 0,
-            live: recording && capturedFirstBufferAt != nil
-                && Date().timeIntervalSince(lastBufferAt) < TrackStatus.liveWindow
-        )
+        return progress.status(recording: recording, sampleRate: sampleRate)
     }
 
     /// Wall-clock time of the first captured buffer — the track's true start,
@@ -75,7 +69,7 @@ final class SystemAudioRecorder {
 
         generation &+= 1
         capturedFirstBufferAt = nil
-        framesWritten = 0
+        progress = WriteProgress()
 
         let description = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
         description.name = "quill system tap"
@@ -193,9 +187,9 @@ final class SystemAudioRecorder {
                 deallocator: nil
             ) else { return }
             do {
-                try file.write(from: buffer)
-                self.framesWritten += Int64(buffer.frameLength)
-                self.lastBufferAt = Date()
+                try self.progress.write(frames: Int64(buffer.frameLength)) {
+                    try file.write(from: buffer)
+                }
             } catch {
                 FileHandle.standardError.write(Data("system track write failed: \(error)\n".utf8))
             }
@@ -221,5 +215,48 @@ final class SystemAudioRecorder {
             tapID = AudioObjectID(kAudioObjectUnknown)
         }
         file = nil
+    }
+}
+
+extension SystemAudioRecorder {
+    /// Mutated under the recorder's state lock. Audio can arrive while the
+    /// writer fails, so only a completed write advances file progress.
+    struct WriteProgress {
+        private var lastBufferAt: ContinuousClock.Instant?
+        private var lastWriteAt: ContinuousClock.Instant?
+        private var firstFailedWriteAt: ContinuousClock.Instant?
+        private var framesWritten: Int64 = 0
+
+        mutating func write(
+            frames: Int64,
+            now: ContinuousClock.Instant = .now,
+            using writer: () throws -> Void
+        ) throws {
+            lastBufferAt = now
+            do {
+                try writer()
+            } catch {
+                firstFailedWriteAt = firstFailedWriteAt ?? now
+                throw error
+            }
+            lastWriteAt = now
+            firstFailedWriteAt = nil
+            framesWritten += frames
+        }
+
+        func status(
+            recording: Bool,
+            sampleRate: Double,
+            now: ContinuousClock.Instant = .now
+        ) -> TrackStatus {
+            let writeStalledSince = firstFailedWriteAt.map { lastWriteAt ?? $0 }
+            return TrackStatus(
+                device: nil,
+                captured: sampleRate > 0 ? Double(framesWritten) / sampleRate : 0,
+                lastBufferAt: recording ? lastBufferAt : nil,
+                writeStalledSince: recording ? writeStalledSince : nil,
+                now: now
+            )
+        }
     }
 }
