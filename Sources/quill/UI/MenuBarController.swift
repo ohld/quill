@@ -4,19 +4,33 @@ import AppKit
 /// a glance and provides the only persistent control surface for the daemon
 /// (since we run as `.accessory` — no dock icon, no main window).
 @MainActor
-final class MenuBarController {
+final class MenuBarController: NSObject, NSMenuDelegate {
     static let autosaveName = "com.ohld.quill.status-item"
     static let preferredPositionKey = "NSStatusItem Preferred Position \(autosaveName)"
     static let preferredPosition = 120
 
-    private let statusItem: NSStatusItem
+    private enum PopoverKind {
+        case other, trackStall, callStopSuggestion
+    }
+
+    private struct TrackStall {
+        let tracks: TrackStallWarnings.Tracks
+        let systemWriteFailed: Bool
+    }
+
+    private let statusItem: NSStatusItem?
+    private let popoverAnchor: NSView?
     private let stateLabel: NSMenuItem
     private let micLabel: NSMenuItem
     private let systemLabel: NSMenuItem
     private let transcriptionLabel: NSMenuItem
     private let toggleItem: NSMenuItem
-    private let completionPopover = NSPopover()
+    private var trackStallWarnings = TrackStallWarnings()
+    private var menuIsTracking = false
+    private var pendingTrackStall: TrackStall?
+    private let completionPopover: NSPopover
     private var closePopoverWorkItem: DispatchWorkItem?
+    private var popoverKind = PopoverKind.other
 
     var onToggle: (() -> Void)?
     var onOpenFolder: (() -> Void)?
@@ -24,12 +38,19 @@ final class MenuBarController {
     var onOpenRecording: ((URL) -> Void)?
     var onQuit: (() -> Void)?
 
-    init() {
+    override convenience init() {
         Self.seedPreferredPosition()
         // Keep the item compact: on notched MacBooks a variable-width title
         // is the first thing macOS hides when the right-hand menu bar fills.
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.autosaveName = Self.autosaveName
+        self.init(statusItem: statusItem, popover: NSPopover(), popoverAnchor: nil)
+    }
+
+    init(statusItem: NSStatusItem?, popover: NSPopover, popoverAnchor: NSView?) {
+        self.statusItem = statusItem
+        self.popoverAnchor = popoverAnchor
+        completionPopover = popover
 
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -90,17 +111,19 @@ final class MenuBarController {
         )
         menu.addItem(quit)
 
+        super.init()
         for item in [toggleItem, openFolder, copyLatestTranscriptPath, madeBy, quit] {
             item.target = self
         }
 
-        statusItem.menu = menu
-        statusItem.isVisible = true
+        menu.delegate = self
+        statusItem?.menu = menu
+        statusItem?.isVisible = true
 
         completionPopover.behavior = .transient
         completionPopover.animates = true
 
-        if let button = statusItem.button {
+        if let button = statusItem?.button {
             button.image = Self.statusImage(recording: false)
             button.imagePosition = .imageOnly
             button.title = ""
@@ -120,7 +143,7 @@ final class MenuBarController {
     func update(recording: Bool, elapsed: String?) {
         stateLabel.title = recording ? "● recording · \(elapsed ?? "0:00")" : "idle"
         toggleItem.title = recording ? "Stop recording" : "Start recording"
-        if let button = statusItem.button {
+        if let button = statusItem?.button {
             // `contentTintColor` is unreliable for status-item template SVGs
             // on macOS 14 and can turn the icon black on a black menu bar.
             // Supply a real red bitmap while recording instead.
@@ -129,16 +152,78 @@ final class MenuBarController {
         }
     }
 
-    /// A recorder is considered connected only after its first audio buffer
-    /// arrives. This distinguishes "the API started" from "audio is flowing".
-    func updateSources(recording: Bool, micActive: Bool, systemActive: Bool) {
-        if !recording {
-            micLabel.title = "Microphone: ready"
-            systemLabel.title = "System audio: ready"
+    /// Per-track status while recording: which microphone, how much audio
+    /// each track has captured, and why a track has stalled.
+    /// nil means no session.
+    func updateSources(mic: TrackStatus?, system: TrackStatus?) {
+        micLabel.title = mic?.line("Microphone") ?? "Microphone: ready"
+        systemLabel.title = system?.line("System audio") ?? "System audio: ready"
+
+        if mic == nil, system == nil {
+            pendingTrackStall = nil
+            if popoverKind != .other {
+                closePopoverWorkItem?.cancel()
+                completionPopover.performClose(nil)
+                popoverKind = .other
+            }
+        }
+
+        guard let tracks = trackStallWarnings.update(mic: mic, system: system) else { return }
+        let warning = TrackStall(tracks: tracks, systemWriteFailed: tracks != .mic && system?.writeStalled == true)
+        if menuIsTracking {
+            // Keep the warning even if the track recovers before the menu closes.
+            if let pending = pendingTrackStall {
+                pendingTrackStall = TrackStall(
+                    tracks: pending.tracks == warning.tracks ? warning.tracks : .both,
+                    systemWriteFailed: pending.systemWriteFailed || warning.systemWriteFailed
+                )
+            } else {
+                pendingTrackStall = warning
+            }
+        } else {
+            showTrackStall(warning)
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        menuIsTracking = true
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        menuIsTracking = false
+        guard let warning = pendingTrackStall else { return }
+        pendingTrackStall = nil
+        showTrackStall(warning)
+    }
+
+    private func showTrackStall(_ warning: TrackStall) {
+        let title = "Прервался захват звука"
+        let detail: String
+        switch warning.tracks {
+        case .mic: detail = "Микрофон"
+        case .system:
+            detail = warning.systemWriteFailed ? "Системный звук (ошибка записи)" : "Системный звук"
+        case .both:
+            detail = warning.systemWriteFailed
+                ? "Микрофон и системный звук (ошибка записи звука)"
+                : "Микрофон и системный звук"
+        }
+
+        if popoverKind == .callStopSuggestion, completionPopover.isShown,
+           let content = completionPopover.contentViewController as? CompletionPopoverViewController {
+            content.showWarning(title: title, detail: detail)
+            completionPopover.contentSize = content.preferredContentSize
             return
         }
-        micLabel.title = micActive ? "Microphone: ● audio flowing" : "Microphone: … waiting for audio"
-        systemLabel.title = systemActive ? "System audio: ● audio flowing" : "System audio: … waiting for audio"
+
+        showPopover(
+            title: title,
+            detail: detail,
+            buttonTitle: nil,
+            dismissAfter: 8,
+            kind: .trackStall,
+            onAction: nil
+        )
     }
 
     /// Show transcription progress/failure as a second status line in the
@@ -203,6 +288,7 @@ final class MenuBarController {
             detail: "Остановить запись и создать транскрипт?",
             buttonTitle: "Остановить и расшифровать",
             dismissAfter: 20,
+            kind: .callStopSuggestion,
             onAction: onStop
         )
     }
@@ -212,12 +298,14 @@ final class MenuBarController {
         detail: String,
         buttonTitle: String?,
         dismissAfter delay: TimeInterval,
+        kind: PopoverKind = .other,
         onAction: (() -> Void)?
     ) {
-        guard let button = statusItem.button else { return }
+        guard let anchor = statusItem?.button ?? popoverAnchor else { return }
 
         closePopoverWorkItem?.cancel()
         completionPopover.performClose(nil)
+        popoverKind = kind
 
         let content = CompletionPopoverViewController(
             title: title,
@@ -230,8 +318,8 @@ final class MenuBarController {
         }
         completionPopover.contentViewController = content
         completionPopover.show(
-            relativeTo: button.bounds,
-            of: button,
+            relativeTo: anchor.bounds,
+            of: anchor,
             preferredEdge: .minY
         )
 
@@ -303,14 +391,15 @@ final class MenuBarController {
 @MainActor
 private final class CompletionPopoverViewController: NSViewController {
     var onAction: (() -> Void)?
+    private let detailLabel: NSTextField
 
     init(title: String, detail: String, buttonTitle: String?) {
+        detailLabel = NSTextField(labelWithString: detail)
         super.init(nibName: nil, bundle: nil)
 
         let titleLabel = NSTextField(labelWithString: title)
         titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
 
-        let detailLabel = NSTextField(labelWithString: detail)
         detailLabel.textColor = .secondaryLabelColor
         detailLabel.lineBreakMode = .byTruncatingMiddle
 
@@ -341,6 +430,14 @@ private final class CompletionPopoverViewController: NSViewController {
         ])
         view = content
         preferredContentSize = content.frame.size
+    }
+
+    func showWarning(title: String, detail: String) {
+        detailLabel.maximumNumberOfLines = 3
+        detailLabel.lineBreakMode = .byWordWrapping
+        detailLabel.preferredMaxLayoutWidth = 258
+        detailLabel.stringValue = "\(title)\n\(detail)"
+        preferredContentSize.height = 138
     }
 
     @available(*, unavailable)

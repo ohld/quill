@@ -30,7 +30,9 @@ struct RecordOnce: ParsableCommand {
     func run() throws {
         guard seconds >= 1 else { throw ValidationError("--seconds must be at least 1") }
         let session = try RecordingSession(config: Config.load(cliOverride: out))
-        try session.start()
+        if let micError = try session.start() {
+            FileHandle.standardError.write(Data("warning: \(micError)\n".utf8))
+        }
         FileHandle.standardError.write(Data(
             "● recording \(seconds)s → \(session.dir.path)\n".utf8
         ))
@@ -158,7 +160,7 @@ final class AppController {
             await notifications.requestAuthorizationIfNeeded()
         }
         menuBar.update(recording: false, elapsed: nil)
-        menuBar.updateSources(recording: false, micActive: false, systemActive: false)
+        menuBar.updateSources(mic: nil, system: nil)
 
         Task { [transcription, root = config.recordingsRoot] in
             await transcription.setProgressHandler { progress in
@@ -201,26 +203,43 @@ final class AppController {
     }
 
     private func startSession(boundTo platform: CallPlatform?) {
+        guard session == nil else { return }
+        let newSession: RecordingSession
         do {
-            let newSession = try RecordingSession(config: config)
-            try newSession.start()
-            session = newSession
-            sessionCallPlatform = platform
-            FileHandle.standardError.write(Data("● recording → \(newSession.dir.path)\n".utf8))
+            newSession = try RecordingSession(config: config)
         } catch {
-            FileHandle.standardError.write(Data("recording start failed: \(error)\n".utf8))
-            menuBar.showMessage(
-                title: "Не удалось начать запись",
-                detail: "\(error)"
-            )
+            showStartFailure(error)
             return
         }
 
+        // Own the session and turn the icon red before any capture starts.
+        // Whatever goes wrong below, a live tap is never hidden behind an
+        // idle icon and the next press stops it instead of starting another.
+        session = newSession
+        sessionCallPlatform = platform
         menuBar.update(recording: true, elapsed: "0:00")
-        menuBar.updateSources(recording: true, micActive: false, systemActive: false)
-        ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
+        menuBar.updateSources(mic: newSession.micStatus, system: newSession.systemStatus)
+        ticker = Self.scheduleRecordingTick { [weak self] in self?.tick() }
+
+        do {
+            let micError = try newSession.start()
+            FileHandle.standardError.write(Data("● recording → \(newSession.dir.path)\n".utf8))
+            if let micError {
+                menuBar.showMessage(
+                    title: "Микрофон не записывается",
+                    detail: "Системный звук пишется, микрофон переподключается · \(micError)"
+                )
+            }
+        } catch {
+            newSession.cancel()
+            finishStoppedSession()
+            showStartFailure(error)
         }
+    }
+
+    private func showStartFailure(_ error: Error) {
+        FileHandle.standardError.write(Data("recording start failed: \(error)\n".utf8))
+        menuBar.showMessage(title: "Не удалось начать запись", detail: "\(error)")
     }
 
     private func stopSession() {
@@ -252,7 +271,7 @@ final class AppController {
         ticker?.invalidate()
         ticker = nil
         menuBar.update(recording: false, elapsed: nil)
-        menuBar.updateSources(recording: false, micActive: false, systemActive: false)
+        menuBar.updateSources(mic: nil, system: nil)
     }
 
     private func showTranscription(_ progress: TranscriptionCoordinator.Progress) {
@@ -283,17 +302,22 @@ final class AppController {
         }
     }
 
+    static func scheduleRecordingTick(_ tick: @escaping @MainActor () -> Void) -> Timer {
+        let timer = Timer(timeInterval: 1, repeats: true) { _ in
+            MainActor.assumeIsolated { tick() }
+        }
+        // NSMenu tracks in a different run loop mode from the rest of the app.
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
+    }
+
     private func tick() {
         guard let session else { return }
         menuBar.update(
             recording: true,
             elapsed: Self.format(Date().timeIntervalSince(session.startedAt))
         )
-        menuBar.updateSources(
-            recording: true,
-            micActive: session.micHasAudio,
-            systemActive: session.systemHasAudio
-        )
+        menuBar.updateSources(mic: session.micStatus, system: session.systemStatus)
     }
 
     private func handleCallPresence(_ event: CallPresenceEvent) {
@@ -358,10 +382,6 @@ final class AppController {
     }
 
     private static func format(_ interval: TimeInterval) -> String {
-        let total = Int(interval)
-        let h = total / 3600, m = (total % 3600) / 60, s = total % 60
-        return h > 0
-            ? String(format: "%d:%02d:%02d", h, m, s)
-            : String(format: "%d:%02d", m, s)
+        TrackStatus.duration(interval)
     }
 }

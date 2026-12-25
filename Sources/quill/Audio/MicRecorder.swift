@@ -1,5 +1,7 @@
 @preconcurrency import AVFoundation
+import CoreAudio
 import Foundation
+import QuillObjC
 
 /// Records the default input device to a file via AVAudioEngine, encoding AAC
 /// mono. Buffers stream straight to disk — nothing is held in memory, so
@@ -16,7 +18,7 @@ import Foundation
 /// AVAudioEngine stops for good when the input route changes mid-call (a
 /// Bluetooth headset connects or drops, the default device switches, another
 /// app reconfigures the mic). A watchdog restarts capture whenever no buffer
-/// has arrived for a few seconds; `MicTrackWriter` resamples the new route to
+/// has arrived for a few seconds; `TrackWriter` resamples the new route to
 /// the file's format and pads the gap so the track stays time-aligned.
 /// `AVAudioEngine` invokes tap closures on its own realtime thread. Swift
 /// cannot prove that relationship safe, so this type is `@unchecked
@@ -28,28 +30,38 @@ final class MicRecorder: @unchecked Sendable {
         case engineStartFailed(Error)
         case fileCreationFailed(Error)
         case formatUnsupported(AVAudioFormat)
+        case routeChanging(tapRate: Double, deviceRate: Double)
+        case audioException(String)
 
         var description: String {
             switch self {
             case .engineStartFailed(let e): return "mic engine start failed: \(e)"
             case .fileCreationFailed(let e): return "mic file creation failed: \(e)"
             case .formatUnsupported(let f): return "can't downmix mic format \(f)"
+            case .routeChanging(let tap, let device):
+                return "mic route is changing (tap \(Int(tap)) Hz, device \(Int(device)) Hz) — try again"
+            case .audioException(let reason): return "mic audio engine error: \(reason)"
             }
         }
     }
 
     private let stateLock = NSLock()
     private var engine = AVAudioEngine()
-    private var writer: MicTrackWriter?
+    private var writer: TrackWriter?
     private var url: URL?
     private var recording = false
     private var voiceProcessing = false
     private var generation: UInt64 = 0
     private var capturedFirstBufferAt: Date?
+    private var progress = WriteProgress()
+    /// Device the raw engine is bound to; nil on the voice-processing path.
+    private var boundDevice: AudioDeviceID?
+    private var deviceName: String?
 
     // Stall watchdog: restarts the engine when buffers stop arriving.
     private var watchdog: DispatchSourceTimer?
-    private var lastBufferAt = Date()
+    // A retry buys the watchdog time, but only a buffer can restore liveness.
+    private var lastWatchdogActivityAt = Date()
     private var stallRestarts = 0
 
     /// Wall-clock time of the first captured buffer — the track's true start,
@@ -66,25 +78,38 @@ final class MicRecorder: @unchecked Sendable {
     private var livenessPeak: Float = 0
     private var livenessSettled = false
 
-    /// Start capturing the mic, encoding AAC into `url` (use a .caf extension).
-    /// A clean stop is still required to finalize AAC packet metadata.
-    func start(writingTo url: URL, voiceProcessing: Bool) throws {
+    var status: TrackStatus {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard !recording else { return }
+        return progress.status(recording: recording, device: deviceName, captured: writer?.duration ?? 0)
+    }
+
+    /// Start capturing the mic, encoding AAC into `url` (use a .caf extension).
+    /// A clean stop is still required to finalize AAC packet metadata.
+    ///
+    /// A mic that cannot start never fails the session: the returned error is
+    /// for display, the recorder stays armed and the watchdog keeps retrying,
+    /// so the system track is recorded regardless.
+    @discardableResult
+    func start(writingTo url: URL, voiceProcessing: Bool) -> Error? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !recording else { return nil }
 
         generation &+= 1
         capturedFirstBufferAt = nil
+        progress = WriteProgress()
         stallRestarts = 0
         self.url = url
         self.voiceProcessing = voiceProcessing
+        recording = true
+        var failure: Error?
         do {
             try attach(generation: generation)
-            recording = true
         } catch {
-            writer = nil
-            self.url = nil
-            throw error
+            failure = error
+            lastWatchdogActivityAt = Date()
+            FileHandle.standardError.write(Data("mic start failed: \(error) — will retry\n".utf8))
         }
 
         let timer = DispatchSource.makeTimerSource(queue: .main)
@@ -92,6 +117,7 @@ final class MicRecorder: @unchecked Sendable {
         timer.setEventHandler { [weak self] in self?.restartIfStalled() }
         timer.resume()
         watchdog = timer
+        return failure
     }
 
     /// Stop capturing and finalize the file. Idempotent.
@@ -110,8 +136,7 @@ final class MicRecorder: @unchecked Sendable {
         // acquired it, and new callbacks use try() and see recording == false.
         writer = nil
         url = nil
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
+        teardownEngine()
         if capturedFirstBufferAt == nil {
             FileHandle.standardError.write(Data(
                 "warning: mic delivered no audio this session — mic track is empty\n".utf8
@@ -124,7 +149,35 @@ final class MicRecorder: @unchecked Sendable {
     /// Build the engine graph and start capture, creating the AAC file on the
     /// first call. Called at start, after a stall, and (raw) if the voice
     /// processing liveness check trips. `stateLock` must be held by the caller.
+    ///
+    /// AVAudioEngine raises Objective-C exceptions on route races. Uncaught,
+    /// AppKit swallows one inside a menu action (start fails with no error)
+    /// and it aborts the app from the watchdog, so every engine call runs
+    /// through the catcher and fails as a Swift error.
     private func attach(generation: UInt64) throws {
+        var failure: Error?
+        do {
+            try QuillExceptionCatcher.perform {
+                do { try self.buildAndStart(generation: generation) } catch { failure = error }
+            }
+        } catch {
+            failure = RecorderError.audioException(error.localizedDescription)
+        }
+        if let failure {
+            teardownEngine()
+            throw failure
+        }
+    }
+
+    /// `stateLock` must be held by the caller.
+    private func teardownEngine() {
+        try? QuillExceptionCatcher.perform {
+            self.engine.stop()
+            self.engine.inputNode.removeTap(onBus: 0)
+        }
+    }
+
+    private func buildAndStart(generation: UInt64) throws {
         engine = AVAudioEngine()
         let input = engine.inputNode
 
@@ -144,7 +197,13 @@ final class MicRecorder: @unchecked Sendable {
                 voice = false
             }
         }
-        let inputFormat = input.outputFormat(forBus: 0)
+        boundDevice = voice ? nil : InputDevices.preferred()
+        deviceName = (boundDevice ?? InputDevices.defaultInput()).flatMap(InputDevices.name)
+        if let boundDevice { Self.bind(input, to: boundDevice) }
+        // After an explicit bind the node's cached output format still
+        // describes the implicit route (a 24 kHz hands-free headset next to
+        // the 48 kHz built-in mic), so read the bound device's format.
+        let inputFormat = voice ? input.outputFormat(forBus: 0) : input.inputFormat(forBus: 0)
 
         // One explicit mono client format for the Voice I/O boundary — never
         // accept the inherited multichannel route format (a 9-channel device
@@ -161,7 +220,7 @@ final class MicRecorder: @unchecked Sendable {
 
         if writer == nil {
             do {
-                writer = try MicTrackWriter(url: url!, sampleRate: monoFormat.sampleRate)
+                writer = try TrackWriter(url: url!, sampleRate: monoFormat.sampleRate, channels: 1)
             } catch {
                 throw RecorderError.fileCreationFailed(error)
             }
@@ -182,6 +241,7 @@ final class MicRecorder: @unchecked Sendable {
             tapFormat = inputFormat
         }
         let checkFrames = Int(monoFormat.sampleRate)
+        try Self.checkTapRate(tapFormat.sampleRate, deviceRate: input.inputFormat(forBus: 0).sampleRate)
         input.installTap(onBus: 0, bufferSize: 4096, format: tapFormat) { [weak self] buffer, _ in
             guard let self, self.stateLock.try() else { return }
             defer { self.stateLock.unlock() }
@@ -196,14 +256,42 @@ final class MicRecorder: @unchecked Sendable {
         do {
             try engine.start()
         } catch {
-            input.removeTap(onBus: 0)
             throw RecorderError.engineStartFailed(error)
         }
-        lastBufferAt = Date()
+        lastWatchdogActivityAt = Date()
 
         let report = "mic: voiceProcessing=\(input.isVoiceProcessingEnabled) "
+            + "device=\(deviceName ?? "?") "
             + "input=\(input.outputFormat(forBus: 0)) tap=\(tapFormat)\n"
         FileHandle.standardError.write(Data(report.utf8))
+    }
+
+    /// `installTap` raises an Objective-C exception when the tap and device
+    /// sample rates differ. Swift cannot catch it: AppKit swallows it inside a
+    /// menu action (no error shown, the system tap keeps running orphaned) and
+    /// it aborts the process from the watchdog. Fail as a Swift error instead.
+    static func checkTapRate(_ tapRate: Double, deviceRate: Double) throws {
+        guard tapRate == deviceRate else {
+            throw RecorderError.routeChanging(tapRate: tapRate, deviceRate: deviceRate)
+        }
+    }
+
+    /// AVAudioEngine's implicit input binding can sit on a route whose IO
+    /// cycle never runs — built-in mic in, AirPods out, the input node then
+    /// reports a 3-channel format and delivers zero buffers for a whole call.
+    /// Binding the chosen input (see `InputDevices`) explicitly makes it deliver.
+    private static func bind(_ input: AVAudioInputNode, to device: AudioDeviceID) {
+        var device = device
+        guard let unit = input.audioUnit else { return }
+        let status = AudioUnitSetProperty(
+            unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+            &device, UInt32(MemoryLayout<AudioDeviceID>.size)
+        )
+        if status != noErr {
+            FileHandle.standardError.write(Data(
+                "warning: binding mic to input device \(device) failed (\(status))\n".utf8
+            ))
+        }
     }
 
     /// `stateLock` must be held by the caller.
@@ -211,10 +299,15 @@ final class MicRecorder: @unchecked Sendable {
         let now = Date()
         let first = capturedFirstBufferAt ?? now
         capturedFirstBufferAt = first
-        lastBufferAt = now
+        lastWatchdogActivityAt = now
         stallRestarts = 0
+        let alreadyFailing = progress.isFailing
         do {
-            try writer?.write(buffer, elapsed: now.timeIntervalSince(first))
+            try progress.write {
+                try writer?.write(buffer, elapsed: now.timeIntervalSince(first))
+            }
+        } catch where alreadyFailing {
+            // Logged when it began.
         } catch {
             FileHandle.standardError.write(Data("mic track write failed: \(error)\n".utf8))
         }
@@ -260,7 +353,12 @@ final class MicRecorder: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard recording else { return }
-        let stalled = Date().timeIntervalSince(lastBufferAt)
+        // The call app opened (or released) a headset mic: follow it.
+        if !voiceProcessing, let preferred = InputDevices.preferred(), preferred != boundDevice {
+            restartLocked(reason: "call microphone is now \(InputDevices.name(of: preferred) ?? "?") — switching")
+            return
+        }
+        let stalled = Date().timeIntervalSince(lastWatchdogActivityAt)
         let limit = min(3 * pow(2, Double(stallRestarts)), 60)
         guard stalled >= limit else { return }
         stallRestarts += 1
@@ -272,101 +370,14 @@ final class MicRecorder: @unchecked Sendable {
     private func restartLocked(reason: String) {
         FileHandle.standardError.write(Data("warning: \(reason)\n".utf8))
         generation &+= 1
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
+        teardownEngine()
         do {
             try attach(generation: generation)
         } catch {
-            lastBufferAt = Date()
+            lastWatchdogActivityAt = Date()
             FileHandle.standardError.write(Data(
                 "mic restart failed: \(error) — will retry\n".utf8
             ))
-        }
-    }
-}
-
-/// The mic track's AAC file with a fixed mono format chosen from the first
-/// route. Buffers from any later route (other rate or channel count) are
-/// converted to it, and time lost between routes is filled with silence so
-/// mic timestamps stay aligned with the system track. Not thread-safe.
-final class MicTrackWriter {
-    let format: AVAudioFormat
-    private(set) var framesWritten: AVAudioFramePosition = 0
-    private let file: AVAudioFile
-    private var converter: AVAudioConverter?
-
-    /// Gaps shorter than this are clock jitter, not lost audio.
-    private static let gapTolerance: TimeInterval = 0.5
-
-    init(url: URL, sampleRate: Double) throws {
-        format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: sampleRate,
-            channels: 1,
-            interleaved: false
-        )!
-        file = try AVAudioFile(
-            forWriting: url,
-            settings: [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: sampleRate,
-                AVNumberOfChannelsKey: 1,
-            ],
-            commonFormat: .pcmFormatFloat32,
-            interleaved: false
-        )
-    }
-
-    /// Append `buffer`, which arrived `elapsed` seconds after the track's
-    /// first buffer.
-    func write(_ buffer: AVAudioPCMBuffer, elapsed: TimeInterval) throws {
-        let expected = AVAudioFramePosition(elapsed * format.sampleRate)
-        if Double(expected - framesWritten) > Self.gapTolerance * format.sampleRate {
-            try writeSilence(frames: expected - framesWritten)
-        }
-        let mono = try convert(buffer)
-        try file.write(from: mono)
-        framesWritten += AVAudioFramePosition(mono.frameLength)
-    }
-
-    private func convert(_ buffer: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
-        if buffer.format == format { return buffer }
-        if converter?.inputFormat != buffer.format {
-            guard let c = AVAudioConverter(from: buffer.format, to: format) else {
-                throw MicRecorder.RecorderError.formatUnsupported(buffer.format)
-            }
-            converter = c
-        }
-        let ratio = format.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
-        guard let converter,
-              let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity)
-        else { throw MicRecorder.RecorderError.formatUnsupported(buffer.format) }
-        var supplied = false
-        var error: NSError?
-        let status = converter.convert(to: out, error: &error) { _, inputStatus in
-            if supplied {
-                inputStatus.pointee = .noDataNow
-                return nil
-            }
-            supplied = true
-            inputStatus.pointee = .haveData
-            return buffer
-        }
-        if status == .error { throw error ?? MicRecorder.RecorderError.formatUnsupported(buffer.format) }
-        return out
-    }
-
-    private func writeSilence(frames: AVAudioFramePosition) throws {
-        var left = frames
-        while left > 0 {
-            let n = AVAudioFrameCount(min(left, 48_000))
-            guard let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: n) else { return }
-            silence.frameLength = n
-            memset(silence.floatChannelData![0], 0, Int(n) * MemoryLayout<Float>.size)
-            try file.write(from: silence)
-            framesWritten += AVAudioFramePosition(n)
-            left -= AVAudioFramePosition(n)
         }
     }
 }
