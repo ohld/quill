@@ -17,6 +17,9 @@ final class TrackWriter {
     private let file: AVAudioFile
     private var converter: AVAudioConverter?
 
+    /// Seconds in the file so far, filled gaps included.
+    var duration: TimeInterval { Double(framesWritten) / format.sampleRate }
+
     /// Gaps shorter than this are clock jitter, not lost audio.
     private static let gapTolerance: TimeInterval = 0.5
 
@@ -97,5 +100,44 @@ final class TrackWriter {
             framesWritten += AVAudioFramePosition(n)
             left -= AVAudioFramePosition(n)
         }
+    }
+}
+
+/// Whether a track is getting onto disk. Audio can keep arriving while the
+/// writer fails, so arrival and completed writes are tracked apart. Mutated
+/// under the owning recorder's state lock.
+struct WriteProgress {
+    private var lastBufferAt: ContinuousClock.Instant?
+    private var lastWriteAt: ContinuousClock.Instant?
+    private var firstFailedWriteAt: ContinuousClock.Instant?
+
+    var isFailing: Bool { firstFailedWriteAt != nil }
+
+    mutating func write(now: ContinuousClock.Instant = .now, using writer: () throws -> Void) throws {
+        lastBufferAt = now
+        do {
+            try writer()
+        } catch {
+            firstFailedWriteAt = firstFailedWriteAt ?? now
+            throw error
+        }
+        lastWriteAt = now
+        firstFailedWriteAt = nil
+    }
+
+    func status(
+        recording: Bool,
+        device: String?,
+        captured: TimeInterval,
+        now: ContinuousClock.Instant = .now
+    ) -> TrackStatus {
+        let writeStalledSince = firstFailedWriteAt.map { lastWriteAt ?? $0 }
+        return TrackStatus(
+            device: device,
+            captured: captured,
+            lastBufferAt: recording ? lastBufferAt : nil,
+            writeStalledSince: recording ? writeStalledSince : nil,
+            now: now
+        )
     }
 }

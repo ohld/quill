@@ -6,18 +6,17 @@ import XCTest
 final class RecordingWarningRegressionTests: XCTestCase {
     func testContinuingSystemCallbacksWarnWhenTheWriterKeepsThrowing() throws {
         let start = ContinuousClock.now
-        var progress = SystemAudioRecorder.WriteProgress()
+        var progress = WriteProgress()
         var warnings = TrackStallWarnings()
-        try progress.write(frames: 48_000, now: start) {}
-        XCTAssertTrue(progress.status(recording: true, sampleRate: 48_000, now: start).live)
+        try progress.write(now: start) {}
+        XCTAssertTrue(progress.status(recording: true, device: nil, captured: 1, now: start).live)
 
         for second in 1...5 {
             let now = start.advanced(by: .seconds(second))
-            XCTAssertThrowsError(try progress.write(frames: 48_000, now: now) {
+            XCTAssertThrowsError(try progress.write(now: now) {
                 throw POSIXError(.ENOSPC)
             })
-            let status = progress.status(recording: true, sampleRate: 48_000, now: now)
-            XCTAssertEqual(status.captured, 1)
+            let status = progress.status(recording: true, device: nil, captured: 1, now: now)
             XCTAssertEqual(status.live, second < 3)
             XCTAssertEqual(status.writeStalled, second >= 3)
             XCTAssertEqual(warnings.update(mic: nil, system: status), second == 3 ? .system : nil)
@@ -27,15 +26,15 @@ final class RecordingWarningRegressionTests: XCTestCase {
         }
 
         let recovery = start.advanced(by: .seconds(6))
-        try progress.write(frames: 48_000, now: recovery) {}
-        let recovered = progress.status(recording: true, sampleRate: 48_000, now: recovery)
+        try progress.write(now: recovery) {}
+        let recovered = progress.status(recording: true, device: nil, captured: 1, now: recovery)
         XCTAssertTrue(recovered.live)
-        XCTAssertEqual(recovered.captured, 2)
         XCTAssertNil(warnings.update(mic: nil, system: recovered))
 
         let silent = progress.status(
             recording: true,
-            sampleRate: 48_000,
+            device: nil,
+            captured: 2,
             now: recovery.advanced(by: TrackStatus.liveWindow)
         )
         XCTAssertEqual(silent.line("System audio"), "System audio: no audio · 0:02")
@@ -44,18 +43,17 @@ final class RecordingWarningRegressionTests: XCTestCase {
 
     func testSystemWriteFailureCanWarnBeforeAnyWriteSucceeds() {
         let start = ContinuousClock.now
-        var progress = SystemAudioRecorder.WriteProgress()
+        var progress = WriteProgress()
         var warnings = TrackStallWarnings()
-        let waiting = progress.status(recording: true, sampleRate: 48_000, now: start)
+        let waiting = progress.status(recording: true, device: nil, captured: 1, now: start)
         XCTAssertNil(warnings.update(mic: nil, system: waiting))
 
         for offset in [Duration.zero, TrackStatus.liveWindow] {
             let now = start.advanced(by: offset)
-            XCTAssertThrowsError(try progress.write(frames: 48_000, now: now) {
+            XCTAssertThrowsError(try progress.write(now: now) {
                 throw POSIXError(.ENOSPC)
             })
-            let status = progress.status(recording: true, sampleRate: 48_000, now: now)
-            XCTAssertEqual(status.captured, 0)
+            let status = progress.status(recording: true, device: nil, captured: 1, now: now)
             XCTAssertEqual(warnings.update(mic: nil, system: status), offset == .zero ? nil : .system)
         }
     }

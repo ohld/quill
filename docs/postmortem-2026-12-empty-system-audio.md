@@ -34,8 +34,8 @@ speakers. The microphone writer had the same fault for a 96 kHz microphone.
 
 ## Checks
 
-- `TrackWriterTests` writes each track at device rates from 16 to 192 kHz and
-  reads the file back: duration, tone and channel order.
+- `TrackWriterTests` writes both tracks at device rates up to 192 kHz and
+  reads the files back: duration, tone and channel order.
 - `Scripts/check-capture.sh [Quill.app]` records real audio through an installed
   app and fails on an empty or silent system track. Run it after installing a
   build and before tagging a release.

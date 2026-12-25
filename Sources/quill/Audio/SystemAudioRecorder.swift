@@ -43,12 +43,11 @@ final class SystemAudioRecorder {
     private var generation: UInt64 = 0
     private var capturedFirstBufferAt: Date?
     private var progress = WriteProgress()
-    private var sampleRate: Double = 0
 
     var status: TrackStatus {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return progress.status(recording: recording, sampleRate: sampleRate)
+        return progress.status(recording: recording, device: nil, captured: writer?.duration ?? 0)
     }
 
     /// Wall-clock time of the first captured buffer — the track's true start,
@@ -83,7 +82,6 @@ final class SystemAudioRecorder {
 
         do {
             let format = try tapStreamFormat()
-            sampleRate = format.sampleRate
             try createAggregateDevice(tapUUID: description.uuid)
             do {
                 writer = try TrackWriter(url: url, sampleRate: format.sampleRate, channels: format.channelCount)
@@ -174,7 +172,7 @@ final class SystemAudioRecorder {
             ) else { return }
             let alreadyFailing = self.progress.isFailing
             do {
-                try self.progress.write(frames: Int64(buffer.frameLength)) {
+                try self.progress.write {
                     try writer.write(buffer, elapsed: now.timeIntervalSince(first))
                 }
             } catch where alreadyFailing {
@@ -204,50 +202,5 @@ final class SystemAudioRecorder {
             tapID = AudioObjectID(kAudioObjectUnknown)
         }
         writer = nil
-    }
-}
-
-extension SystemAudioRecorder {
-    /// Mutated under the recorder's state lock. Audio can arrive while the
-    /// writer fails, so only a completed write advances file progress.
-    struct WriteProgress {
-        private var lastBufferAt: ContinuousClock.Instant?
-        private var lastWriteAt: ContinuousClock.Instant?
-        private var firstFailedWriteAt: ContinuousClock.Instant?
-        private var framesWritten: Int64 = 0
-
-        var isFailing: Bool { firstFailedWriteAt != nil }
-
-        mutating func write(
-            frames: Int64,
-            now: ContinuousClock.Instant = .now,
-            using writer: () throws -> Void
-        ) throws {
-            lastBufferAt = now
-            do {
-                try writer()
-            } catch {
-                firstFailedWriteAt = firstFailedWriteAt ?? now
-                throw error
-            }
-            lastWriteAt = now
-            firstFailedWriteAt = nil
-            framesWritten += frames
-        }
-
-        func status(
-            recording: Bool,
-            sampleRate: Double,
-            now: ContinuousClock.Instant = .now
-        ) -> TrackStatus {
-            let writeStalledSince = firstFailedWriteAt.map { lastWriteAt ?? $0 }
-            return TrackStatus(
-                device: nil,
-                captured: sampleRate > 0 ? Double(framesWritten) / sampleRate : 0,
-                lastBufferAt: recording ? lastBufferAt : nil,
-                writeStalledSince: recording ? writeStalledSince : nil,
-                now: now
-            )
-        }
     }
 }

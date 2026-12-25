@@ -53,7 +53,7 @@ final class MicRecorder: @unchecked Sendable {
     private var voiceProcessing = false
     private var generation: UInt64 = 0
     private var capturedFirstBufferAt: Date?
-    private var lastBufferAt: ContinuousClock.Instant?
+    private var progress = WriteProgress()
     /// Device the raw engine is bound to; nil on the voice-processing path.
     private var boundDevice: AudioDeviceID?
     private var deviceName: String?
@@ -81,11 +81,7 @@ final class MicRecorder: @unchecked Sendable {
     var status: TrackStatus {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return TrackStatus(
-            device: deviceName,
-            captured: writer.map { Double($0.framesWritten) / $0.format.sampleRate } ?? 0,
-            lastBufferAt: recording ? lastBufferAt : nil
-        )
+        return progress.status(recording: recording, device: deviceName, captured: writer?.duration ?? 0)
     }
 
     /// Start capturing the mic, encoding AAC into `url` (use a .caf extension).
@@ -102,7 +98,7 @@ final class MicRecorder: @unchecked Sendable {
 
         generation &+= 1
         capturedFirstBufferAt = nil
-        lastBufferAt = nil
+        progress = WriteProgress()
         stallRestarts = 0
         self.url = url
         self.voiceProcessing = voiceProcessing
@@ -303,11 +299,15 @@ final class MicRecorder: @unchecked Sendable {
         let now = Date()
         let first = capturedFirstBufferAt ?? now
         capturedFirstBufferAt = first
-        lastBufferAt = .now
         lastWatchdogActivityAt = now
         stallRestarts = 0
+        let alreadyFailing = progress.isFailing
         do {
-            try writer?.write(buffer, elapsed: now.timeIntervalSince(first))
+            try progress.write {
+                try writer?.write(buffer, elapsed: now.timeIntervalSince(first))
+            }
+        } catch where alreadyFailing {
+            // Logged when it began.
         } catch {
             FileHandle.standardError.write(Data("mic track write failed: \(error)\n".utf8))
         }
