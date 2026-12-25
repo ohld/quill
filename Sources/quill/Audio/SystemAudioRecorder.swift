@@ -37,7 +37,7 @@ final class SystemAudioRecorder {
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
-    private var file: AVAudioFile?
+    private var writer: TrackWriter?
     private let queue = DispatchQueue(label: "com.ohld.quill.system-tap")
     private var recording = false
     private var generation: UInt64 = 0
@@ -85,7 +85,11 @@ final class SystemAudioRecorder {
             let format = try tapStreamFormat()
             sampleRate = format.sampleRate
             try createAggregateDevice(tapUUID: description.uuid)
-            file = try makeFile(url: url, format: format)
+            do {
+                writer = try TrackWriter(url: url, sampleRate: format.sampleRate, channels: format.channelCount)
+            } catch {
+                throw RecorderError.fileCreationFailed(error)
+            }
             try installIOProc(format: format, generation: generation)
         } catch {
             cleanup()
@@ -106,7 +110,7 @@ final class SystemAudioRecorder {
         // No IOProc can be writing here: an existing writer had to release
         // this lock first, and new callbacks use try() and are rejected by the
         // generation check. Releasing now finalizes AAC before stop returns.
-        file = nil
+        writer = nil
         if let procID, aggregateID != kAudioObjectUnknown {
             AudioDeviceStop(aggregateID, procID)
         }
@@ -151,24 +155,6 @@ final class SystemAudioRecorder {
         aggregateID = newAggregateID
     }
 
-    private func makeFile(url: URL, format: AVAudioFormat) throws -> AVAudioFile {
-        let settings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: format.sampleRate,
-            AVNumberOfChannelsKey: format.channelCount,
-        ]
-        do {
-            return try AVAudioFile(
-                forWriting: url,
-                settings: settings,
-                commonFormat: format.commonFormat,
-                interleaved: format.isInterleaved
-            )
-        } catch {
-            throw RecorderError.fileCreationFailed(error)
-        }
-    }
-
     /// `stateLock` must be held by the caller.
     private func installIOProc(format: AVAudioFormat, generation: UInt64) throws {
         var status = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, queue) {
@@ -177,10 +163,10 @@ final class SystemAudioRecorder {
             defer { self.stateLock.unlock() }
             guard self.recording,
                   self.generation == generation,
-                  let file = self.file else { return }
-            if self.capturedFirstBufferAt == nil {
-                self.capturedFirstBufferAt = Date()
-            }
+                  let writer = self.writer else { return }
+            let now = Date()
+            let first = self.capturedFirstBufferAt ?? now
+            self.capturedFirstBufferAt = first
             guard let buffer = AVAudioPCMBuffer(
                 pcmFormat: format,
                 bufferListNoCopy: inInputData,
@@ -188,7 +174,7 @@ final class SystemAudioRecorder {
             ) else { return }
             do {
                 try self.progress.write(frames: Int64(buffer.frameLength)) {
-                    try file.write(from: buffer)
+                    try writer.write(buffer, elapsed: now.timeIntervalSince(first))
                 }
             } catch {
                 FileHandle.standardError.write(Data("system track write failed: \(error)\n".utf8))
@@ -214,7 +200,7 @@ final class SystemAudioRecorder {
             AudioHardwareDestroyProcessTap(tapID)
             tapID = AudioObjectID(kAudioObjectUnknown)
         }
-        file = nil
+        writer = nil
     }
 }
 

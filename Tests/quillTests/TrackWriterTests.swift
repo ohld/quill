@@ -2,7 +2,7 @@ import AVFoundation
 import XCTest
 @testable import quill
 
-final class MicTrackWriterTests: XCTestCase {
+final class TrackWriterTests: XCTestCase {
     /// Regression for the 2026-10-31 empty mic track: capture restarts on a
     /// new route (different rate and channel count) must keep writing to the
     /// same file, with the dead interval padded so the track stays aligned.
@@ -13,7 +13,7 @@ final class MicTrackWriterTests: XCTestCase {
 
         let expected = 48_000.0 * 4
         do {
-            let writer = try MicTrackWriter(url: url, sampleRate: 48_000)
+            let writer = try TrackWriter(url: url, sampleRate: 48_000, channels: 1)
             // 1 s from a 3-channel 48 kHz route.
             try writer.write(tone(sampleRate: 48_000, channels: 3, seconds: 1), elapsed: 0)
             // Route dies, capture resumes 3 s later on a 1-channel 24 kHz route.

@@ -18,7 +18,7 @@ import QuillObjC
 /// AVAudioEngine stops for good when the input route changes mid-call (a
 /// Bluetooth headset connects or drops, the default device switches, another
 /// app reconfigures the mic). A watchdog restarts capture whenever no buffer
-/// has arrived for a few seconds; `MicTrackWriter` resamples the new route to
+/// has arrived for a few seconds; `TrackWriter` resamples the new route to
 /// the file's format and pads the gap so the track stays time-aligned.
 /// `AVAudioEngine` invokes tap closures on its own realtime thread. Swift
 /// cannot prove that relationship safe, so this type is `@unchecked
@@ -47,7 +47,7 @@ final class MicRecorder: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private var engine = AVAudioEngine()
-    private var writer: MicTrackWriter?
+    private var writer: TrackWriter?
     private var url: URL?
     private var recording = false
     private var voiceProcessing = false
@@ -224,7 +224,7 @@ final class MicRecorder: @unchecked Sendable {
 
         if writer == nil {
             do {
-                writer = try MicTrackWriter(url: url!, sampleRate: monoFormat.sampleRate)
+                writer = try TrackWriter(url: url!, sampleRate: monoFormat.sampleRate, channels: 1)
             } catch {
                 throw RecorderError.fileCreationFailed(error)
             }
@@ -378,92 +378,6 @@ final class MicRecorder: @unchecked Sendable {
             FileHandle.standardError.write(Data(
                 "mic restart failed: \(error) — will retry\n".utf8
             ))
-        }
-    }
-}
-
-/// The mic track's AAC file with a fixed mono format chosen from the first
-/// route. Buffers from any later route (other rate or channel count) are
-/// converted to it, and time lost between routes is filled with silence so
-/// mic timestamps stay aligned with the system track. Not thread-safe.
-final class MicTrackWriter {
-    let format: AVAudioFormat
-    private(set) var framesWritten: AVAudioFramePosition = 0
-    private let file: AVAudioFile
-    private var converter: AVAudioConverter?
-
-    /// Gaps shorter than this are clock jitter, not lost audio.
-    private static let gapTolerance: TimeInterval = 0.5
-
-    init(url: URL, sampleRate: Double) throws {
-        format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: sampleRate,
-            channels: 1,
-            interleaved: false
-        )!
-        file = try AVAudioFile(
-            forWriting: url,
-            settings: [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: sampleRate,
-                AVNumberOfChannelsKey: 1,
-            ],
-            commonFormat: .pcmFormatFloat32,
-            interleaved: false
-        )
-    }
-
-    /// Append `buffer`, which arrived `elapsed` seconds after the track's
-    /// first buffer.
-    func write(_ buffer: AVAudioPCMBuffer, elapsed: TimeInterval) throws {
-        let expected = AVAudioFramePosition(elapsed * format.sampleRate)
-        if Double(expected - framesWritten) > Self.gapTolerance * format.sampleRate {
-            try writeSilence(frames: expected - framesWritten)
-        }
-        let mono = try convert(buffer)
-        try file.write(from: mono)
-        framesWritten += AVAudioFramePosition(mono.frameLength)
-    }
-
-    private func convert(_ buffer: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
-        if buffer.format == format { return buffer }
-        if converter?.inputFormat != buffer.format {
-            guard let c = AVAudioConverter(from: buffer.format, to: format) else {
-                throw MicRecorder.RecorderError.formatUnsupported(buffer.format)
-            }
-            converter = c
-        }
-        let ratio = format.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
-        guard let converter,
-              let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity)
-        else { throw MicRecorder.RecorderError.formatUnsupported(buffer.format) }
-        var supplied = false
-        var error: NSError?
-        let status = converter.convert(to: out, error: &error) { _, inputStatus in
-            if supplied {
-                inputStatus.pointee = .noDataNow
-                return nil
-            }
-            supplied = true
-            inputStatus.pointee = .haveData
-            return buffer
-        }
-        if status == .error { throw error ?? MicRecorder.RecorderError.formatUnsupported(buffer.format) }
-        return out
-    }
-
-    private func writeSilence(frames: AVAudioFramePosition) throws {
-        var left = frames
-        while left > 0 {
-            let n = AVAudioFrameCount(min(left, 48_000))
-            guard let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: n) else { return }
-            silence.frameLength = n
-            memset(silence.floatChannelData![0], 0, Int(n) * MemoryLayout<Float>.size)
-            try file.write(from: silence)
-            framesWritten += AVAudioFramePosition(n)
-            left -= AVAudioFramePosition(n)
         }
     }
 }
